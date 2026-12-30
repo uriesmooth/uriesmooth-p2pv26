@@ -20,12 +20,14 @@ export interface PhoneEngineConfig {
     onStateChange?: (newState: CallState) => void;
     onRemoteStream?: (stream: MediaStream) => void;
     onIceCandidate?: (candidate: RTCIceCandidate) => void;
+    onRenegotiationOffer?: (offer: RTCSessionDescriptionInit) => void;
 }
 
 export class UriesmoothPhoneEngine {
     private pc: RTCPeerConnection | null = null;
     private localStream: MediaStream | null = null;
     private remoteStream: MediaStream | null = null;
+    private pendingCandidates: RTCIceCandidateInit[] = [];
     private state: CallState = 'IDLE';
     private config: PhoneEngineConfig;
 
@@ -76,32 +78,38 @@ export class UriesmoothPhoneEngine {
         this.setState('RINGING_OUTBOUND');
 
         const offer = await this.pc!.createOffer();
-        // Modify SDP to enforce Opus codec preference & In-Band Forward Error Correction (FEC)
         const optimizedSdp = this.optimizeSdpForOpusFec(offer.sdp!);
-        const modifiedOffer = new RTCSessionDescription({ type: 'offer', sdp: optimizedSdp });
+        const modifiedOffer: RTCSessionDescriptionInit = { type: 'offer', sdp: optimizedSdp };
 
         await this.pc!.setLocalDescription(modifiedOffer);
         return modifiedOffer;
     }
 
     /**
-     * Processes incoming call offer and returns SDP Answer
+     * Processes incoming call offer (initial or ICE restart renegotiation) and returns SDP Answer
      */
     public async handleOffer(offerSdp: RTCSessionDescriptionInit): Promise<RTCSessionDescriptionInit> {
         if (!this.localStream) {
             await this.initializeAudio();
         }
 
-        this.setupPeerConnection();
-        this.setState('RINGING_INBOUND');
+        const isRenegotiation = this.pc !== null && this.pc.signalingState !== 'closed';
+        if (!isRenegotiation) {
+            this.setupPeerConnection();
+            this.setState('RINGING_INBOUND');
+        }
 
         await this.pc!.setRemoteDescription(new RTCSessionDescription(offerSdp));
+        await this.flushPendingCandidates();
+
         const answer = await this.pc!.createAnswer();
         const optimizedSdp = this.optimizeSdpForOpusFec(answer.sdp!);
-        const modifiedAnswer = new RTCSessionDescription({ type: 'answer', sdp: optimizedSdp });
+        const modifiedAnswer: RTCSessionDescriptionInit = { type: 'answer', sdp: optimizedSdp };
 
         await this.pc!.setLocalDescription(modifiedAnswer);
-        this.setState('CONNECTING');
+        if (!isRenegotiation) {
+            this.setState('CONNECTING');
+        }
         return modifiedAnswer;
     }
 
@@ -111,14 +119,27 @@ export class UriesmoothPhoneEngine {
     public async handleAnswer(answerSdp: RTCSessionDescriptionInit): Promise<void> {
         if (!this.pc) return;
         await this.pc.setRemoteDescription(new RTCSessionDescription(answerSdp));
-        this.setState('CONNECTING');
+        await this.flushPendingCandidates();
+        if (this.state !== 'CONNECTED' && this.state !== 'RECONNECTING') {
+            this.setState('CONNECTING');
+        }
     }
 
     /**
-     * Adds remote ICE Candidate gathered via signaling channel
+     * Adds remote ICE Candidate gathered via signaling channel (queues if remoteDescription isn't set yet)
      */
     public async addIceCandidate(candidate: RTCIceCandidateInit): Promise<void> {
-        if (this.pc && this.pc.remoteDescription) {
+        if (!this.pc || !this.pc.remoteDescription) {
+            this.pendingCandidates.push(candidate);
+            return;
+        }
+        await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+
+    private async flushPendingCandidates(): Promise<void> {
+        if (!this.pc || !this.pc.remoteDescription) return;
+        while (this.pendingCandidates.length > 0) {
+            const candidate = this.pendingCandidates.shift()!;
             await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
         }
     }
@@ -127,16 +148,22 @@ export class UriesmoothPhoneEngine {
      * Terminate the call and clean up all allocated media devices and RTC sockets
      */
     public hangup(): void {
+        this.pendingCandidates = [];
         if (this.localStream) {
-            this.localStream.getTracks().forEach(track => track.stop());
+            this.localStream.getTracks().forEach(track => {
+                track.onended = null;
+                track.stop();
+            });
             this.localStream = null;
         }
         if (this.pc) {
+            this.pc.ontrack = null;
             this.pc.onicecandidate = null;
             this.pc.onconnectionstatechange = null;
             this.pc.close();
             this.pc = null;
         }
+        this.remoteStream = null;
         this.setState('DISCONNECTED');
     }
 
@@ -144,6 +171,11 @@ export class UriesmoothPhoneEngine {
      * Internal: Builds peer connection and configures event handlers
      */
     private setupPeerConnection(): void {
+        if (this.pc) {
+            this.pc.close();
+        }
+        this.pendingCandidates = [];
+
         this.pc = new RTCPeerConnection({
             iceServers: this.config.iceServers,
             iceTransportPolicy: 'all',
@@ -157,11 +189,20 @@ export class UriesmoothPhoneEngine {
             this.pc?.addTrack(track, this.localStream!);
         });
 
-        // Listen for inbound tracks
+        // Listen for inbound tracks (supports streamless track events)
         this.pc.ontrack = (event) => {
-            event.streams[0].getTracks().forEach(track => {
-                this.remoteStream?.addTrack(track);
-            });
+            if (!this.remoteStream) {
+                this.remoteStream = new MediaStream();
+            }
+            if (event.streams && event.streams[0]) {
+                event.streams[0].getTracks().forEach(track => {
+                    if (!this.remoteStream!.getTracks().includes(track)) {
+                        this.remoteStream!.addTrack(track);
+                    }
+                });
+            } else if (!this.remoteStream.getTracks().includes(event.track)) {
+                this.remoteStream.addTrack(event.track);
+            }
             if (this.config.onRemoteStream) {
                 this.config.onRemoteStream(this.remoteStream);
             }
@@ -183,7 +224,10 @@ export class UriesmoothPhoneEngine {
                     break;
                 case 'disconnected':
                     this.setState('RECONNECTING');
-                    this.attemptIceRestart();
+                    this.attemptIceRestart().catch(err => {
+                        console.error('[Uriesmooth] ICE Restart failed:', err);
+                        this.setState('FAILED');
+                    });
                     break;
                 case 'failed':
                     this.setState('FAILED');
@@ -194,22 +238,41 @@ export class UriesmoothPhoneEngine {
     }
 
     /**
-     * Triggers an explicit ICE restart if connection drops mid-call
+     * Triggers an explicit ICE restart if connection drops mid-call and emits the new offer
      */
     private async attemptIceRestart(): Promise<void> {
-        if (this.pc && this.pc.restartIce) {
-            console.warn('[Uriesmooth] Network drop detected. Re-negotiating ICE Candidates...');
+        if (!this.pc) return;
+        console.warn('[Uriesmooth] Network drop detected. Re-negotiating ICE Candidates...');
+        if (this.pc.restartIce) {
             this.pc.restartIce();
-            const offer = await this.pc.createOffer({ iceRestart: true });
-            await this.pc.setLocalDescription(offer);
+        }
+        const offer = await this.pc.createOffer({ iceRestart: true });
+        const optimizedSdp = this.optimizeSdpForOpusFec(offer.sdp!);
+        const modifiedOffer: RTCSessionDescriptionInit = { type: 'offer', sdp: optimizedSdp };
+
+        await this.pc.setLocalDescription(modifiedOffer);
+        if (this.config.onRenegotiationOffer) {
+            this.config.onRenegotiationOffer(modifiedOffer);
         }
     }
 
     /**
-     * Injects Opus Forward Error Correction (useinbandfec=1) directly into SDP payload
+     * Injects Opus Forward Error Correction (useinbandfec=1) without duplicating existing parameters
      */
     private optimizeSdpForOpusFec(sdp: string): string {
-        return sdp.replace(/a=fmtp:111 /g, 'a=fmtp:111 useinbandfec=1; stereo=0; sprop-stereo=0; ');
+        return sdp.replace(/^(a=fmtp:111\s+)(.*)$/gm, (_match, prefix, params) => {
+            let updated = params.trim();
+            if (!/\buseinbandfec=/.test(updated)) {
+                updated = `useinbandfec=1; ${updated}`;
+            }
+            if (!/\bstereo=/.test(updated)) {
+                updated = `${updated}; stereo=0`;
+            }
+            if (!/\bsprop-stereo=/.test(updated)) {
+                updated = `${updated}; sprop-stereo=0`;
+            }
+            return `${prefix}${updated}`;
+        });
     }
 
     private handleHardwareDrop(): void {
